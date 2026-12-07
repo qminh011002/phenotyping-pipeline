@@ -50,7 +50,15 @@ const HISTORY: Row[] = [
     [[MOD, 'S'], 'Save now (edits also save automatically)'],
 ];
 
-const BOX_TOOLS: Row[] = [[['D'], 'Draw a new box (drag)'], ...COMMON_TOOLS];
+const BOX_TOOLS: Row[] = [
+    [['D'], 'Draw a new box (drag)'],
+    [['drag'], 'Select tool: drag empty space to select several boxes'],
+    [['⇧', 'click'], 'Add / remove a box from the selection'],
+    [[MOD, 'A'], 'Select every box on screen'],
+    [['L'], 'Select every detection under 50% confidence (red)'],
+    [['Del'], 'Delete the selected boxes'],
+    ...COMMON_TOOLS.filter(([keys]) => keys[0] !== 'Del'),
+];
 
 const POLYGON_TOOLS: Row[] = [
     [['D'], 'Draw a new outline (click to place points)'],

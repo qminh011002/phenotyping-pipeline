@@ -58,7 +58,7 @@ const TOOLS: ToolDef[] = [
     {
         id: 'select',
         label: 'Select',
-        hint: 'Select, move and reshape · drag empty space to pan',
+        hint: 'Select, move and reshape · Space-drag to pan',
         shortcut: 'V',
         Icon: MousePointer2,
         capability: null,

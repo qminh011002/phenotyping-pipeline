@@ -27,7 +27,7 @@ import {
     type MouseEvent as ReactMouseEvent,
     type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { Trash2 } from 'lucide-react';
+import { Trash2, TriangleAlert } from 'lucide-react';
 import Konva from 'konva';
 import type { Context } from 'konva/lib/Context';
 import type { KonvaEventObject } from 'konva/lib/Node';
@@ -39,7 +39,16 @@ import { cn } from '@/lib/utils';
 import { http } from '@/services/http';
 import type { BBox } from '@/types/api';
 
-import { clampBox, enforceMinSize, MIN_BOX_SIZE, normalizeBox, pickBoxAt } from '../lib/bboxMath';
+import {
+    boxesInRect,
+    clampBox,
+    enforceMinSize,
+    isLowConfidence,
+    isShown as isVisible,
+    MIN_BOX_SIZE,
+    normalizeBox,
+    pickBoxAt,
+} from '../lib/bboxMath';
 import { CanvasHint, SaveIndicator, ZoomControls } from './ViewerChrome';
 
 // ── Props ──────────────────────────────────────────────────────────────────
@@ -48,18 +57,22 @@ export type OverlayImageTool = 'drag' | 'draw' | 'erase';
 
 export interface OverlayImageEditor {
     /**
-     * drag  = select / move / resize, drag empty space to pan;
+     * drag  = select / move / resize; drag empty space to marquee-select
+     *         several boxes (pan with Space or the middle button);
      * draw  = rubber-band a new box (pan with Space or the middle button);
      * erase = click a box to delete it, drag to pan.
      */
     mode: OverlayImageTool;
-    /** Index into `annotations` of the selected box; null = none. */
-    selectedIndex: number | null;
+    /**
+     * Indices into `annotations` of the selected boxes; empty = none. One
+     * selected box gets resize handles; several move and delete together.
+     */
+    selectedIndices: readonly number[];
     /** Confidence threshold — model-origin boxes below this are hidden. */
     confidenceThreshold: number;
     /** Default class label assigned to user-drawn boxes. */
     defaultClass?: string;
-    onSelect: (index: number | null) => void;
+    onSelect: (indices: number[]) => void;
     /** Commit a finished gesture (once, on pointerup). */
     onCommit: (boxes: BBox[]) => void;
 }
@@ -99,17 +112,25 @@ const MIN_SCALE = 0.02;
 const MAX_SCALE = 20;
 const ZOOM_FACTOR = 1.15;
 
-// All non-selected boxes share one yellow stroke (model + user). Selection
-// stays blue so it remains distinguishable; the erase target turns red.
+// Non-selected boxes share one yellow stroke (model + user), except model
+// detections under 50% confidence, which are flagged in red-orange so the
+// reviewer checks them first (same bucket as "< 50%" in the stat board).
+// Selection stays blue so it remains distinguishable; the erase target
+// turns red with a fill.
 const STROKE_BOX = '#facc15'; // tailwind yellow-400
+const STROKE_LOW = '#ff4d6d'; // flagged: confidence < 50%
 const STROKE_SELECTED = '#3b82f6';
 const FILL_SELECTED = 'rgba(59,130,246,0.10)';
+// Marquee: Explorer-style solid outline over a translucent blue fill.
+const FILL_MARQUEE = 'rgba(59,130,246,0.22)';
 const STROKE_ERASE = '#ef4444';
 const FILL_ERASE = 'rgba(239,68,68,0.28)';
 
 /** Stroke widths in screen pixels (constant at every zoom level). */
 const STROKE_PX = 1.5;
 const STROKE_ACTIVE_PX = 2.5;
+/** Flagged boxes are a touch heavier so they read at a glance. */
+const STROKE_LOW_PX = 2;
 
 // Default dim is "darker" by design — emphasizes the boxes on busy scenes.
 // Hover adds a second pass that darkens everything *except* the hovered box,
@@ -118,6 +139,11 @@ const DIM_OPACITY_BASE = 0.5;
 const DIM_OPACITY_HOVER = 0.6; // additional dim on top of base when hovering
 
 const HANDLE_PX = 10;
+
+/** Pointer travel (screen px) before a press on empty space becomes a drag. */
+const DRAG_THRESHOLD_PX = 3;
+
+const NO_SELECTION: readonly number[] = [];
 
 /** Breathing room around a fitted image, in screen pixels. */
 const FIT_MARGIN = 12;
@@ -175,10 +201,6 @@ async function loadImageEl(
     }
 }
 
-function isVisible(b: BBox, threshold: number): boolean {
-    return b.origin === 'user' || b.confidence >= threshold;
-}
-
 function isTyping(target: EventTarget | null): boolean {
     return (
         target instanceof HTMLInputElement ||
@@ -215,6 +237,10 @@ export const OverlayImage = memo(function OverlayImage({
     const [hoverIdx, setHoverIdx] = useState<number | null>(null);
     // Transient preview while rubber-banding a new box.
     const [rubberBand, setRubberBand] = useState<[number, number, number, number] | null>(null);
+    // A marquee is on screen (drag mode). Its geometry is moved imperatively
+    // on the Konva node — pointer moves never re-render React.
+    const [selectingArea, setSelectingArea] = useState(false);
+    const marqueeNodeRef = useRef<Konva.Rect>(null);
     // True while a drag / resize / rubber-band is in flight — hides the dim layer.
     const [interacting, setInteracting] = useState(false);
     // Cursor in image coords — drives the draw-mode crosshair.
@@ -227,7 +253,10 @@ export const OverlayImage = memo(function OverlayImage({
 
     const editing = editor !== undefined;
     const mode: OverlayImageTool = editor?.mode ?? 'drag';
-    const selectedIndex = editor?.selectedIndex ?? null;
+    const selectedIndices = editor?.selectedIndices ?? NO_SELECTION;
+    const selectedSet = useMemo(() => new Set(selectedIndices), [selectedIndices]);
+    /** The selected box when exactly one is selected (resize handles + panel). */
+    const selectedIndex = selectedIndices.length === 1 ? selectedIndices[0] : null;
     const confidenceThreshold = editor?.confidenceThreshold ?? 0;
     // Defer the threshold for the box filter. The slider in the parent stays
     // at 60 fps because React drops intermediate values that arrive before
@@ -582,14 +611,32 @@ export const OverlayImage = memo(function OverlayImage({
     }, [mode]);
 
     // ── Commit helpers ──────────────────────────────────────────────────────
-    const deleteBox = useCallback(
-        (index: number) => {
-            if (!editor) return;
+    const deleteBoxes = useCallback(
+        (indices: readonly number[]) => {
+            if (!editor || indices.length === 0) return;
+            const doomed = new Set(indices);
             setHoverIdx(null);
-            editor.onCommit(annotations.filter((_, i) => i !== index));
-            editor.onSelect(null);
+            editor.onCommit(annotations.filter((_, i) => !doomed.has(i)));
+            editor.onSelect([]);
         },
         [editor, annotations],
+    );
+
+    /** Click on a box: select it alone, or toggle it in/out with Shift. */
+    const selectBox = useCallback(
+        (index: number, additive: boolean) => {
+            if (!editor) return;
+            if (!additive) {
+                editor.onSelect([index]);
+                return;
+            }
+            editor.onSelect(
+                selectedSet.has(index)
+                    ? selectedIndices.filter((i) => i !== index)
+                    : [...selectedIndices, index],
+            );
+        },
+        [editor, selectedIndices, selectedSet],
     );
 
     // ── Draw mode: rubber-band ──────────────────────────────────────────────
@@ -617,7 +664,7 @@ export const OverlayImage = memo(function OverlayImage({
         };
         const next = [...annotations, newBox];
         editor.onCommit(next);
-        editor.onSelect(next.length - 1);
+        editor.onSelect([next.length - 1]);
     }, [editor, getImagePointer, imageEl, annotations]);
 
     // Releasing outside the canvas still finishes the box.
@@ -640,6 +687,56 @@ export const OverlayImage = memo(function OverlayImage({
         setInteracting(false);
     }, [mode]);
 
+    // ── Drag mode: marquee selection ────────────────────────────────────────
+    // A press on empty space arms the marquee; it appears once the pointer has
+    // moved past DRAG_THRESHOLD_PX, so a plain click still deselects. On
+    // release every visible box the marquee touches is selected — added to
+    // the current selection when Shift was held at the press.
+    const marqueeStartRef = useRef<{ x: number; y: number; additive: boolean } | null>(null);
+    const marqueeRef = useRef<[number, number, number, number] | null>(null);
+
+    const cancelMarquee = useCallback(() => {
+        const wasShown = marqueeRef.current !== null;
+        marqueeStartRef.current = null;
+        marqueeRef.current = null;
+        if (wasShown) {
+            setSelectingArea(false);
+            setInteracting(false);
+        }
+    }, []);
+
+    const finishMarquee = useCallback(() => {
+        const start = marqueeStartRef.current;
+        const rect = marqueeRef.current;
+        cancelMarquee();
+        if (!start || !rect || !editor) return;
+        const { annotations: boxes, visible: indices } = boxesRef.current;
+        const hits = boxesInRect(boxes, indices, rect[0], rect[1], rect[2], rect[3]);
+        if (!start.additive) {
+            editor.onSelect(hits);
+            return;
+        }
+        const merged = new Set(selectedIndices);
+        for (const index of hits) merged.add(index);
+        editor.onSelect([...merged]);
+    }, [cancelMarquee, editor, selectedIndices]);
+
+    // Releasing outside the canvas still finishes the selection.
+    useEffect(() => {
+        if (!selectingArea) return;
+        window.addEventListener('mouseup', finishMarquee);
+        window.addEventListener('touchend', finishMarquee);
+        return () => {
+            window.removeEventListener('mouseup', finishMarquee);
+            window.removeEventListener('touchend', finishMarquee);
+        };
+    }, [selectingArea, finishMarquee]);
+
+    // Leaving drag mode mid-gesture drops the marquee.
+    useEffect(() => {
+        if (mode !== 'drag') cancelMarquee();
+    }, [mode, cancelMarquee]);
+
     // ── Stage pointer handlers ──────────────────────────────────────────────
     // A press that starts on the stage itself (no node under it) and does not
     // move is a "click": on a box it selects (drag) or deletes (erase), on
@@ -659,16 +756,26 @@ export const OverlayImage = memo(function OverlayImage({
             } else {
                 backgroundDownPos.current = null;
             }
-            if (!editing || mode !== 'draw') return;
+            if (!editing) return;
             const button = 'button' in e.evt ? e.evt.button : 0;
             if (button !== 0) return;
+            if (mode === 'drag') {
+                // Arm the marquee — only from empty space; a press on a box
+                // selects or moves that box instead.
+                if (e.target !== stage || !overlayShown) return;
+                const pt = getImagePointer();
+                if (!pt || pickBoxAt(annotations, visible, pt.x, pt.y) !== null) return;
+                marqueeStartRef.current = { x: pt.x, y: pt.y, additive: e.evt.shiftKey };
+                return;
+            }
+            if (mode !== 'draw') return;
             const pt = getImagePointer();
             if (!pt) return;
             drawStartRef.current = pt;
             setRubberBand([pt.x, pt.y, pt.x, pt.y]);
             setInteracting(true);
         },
-        [editing, mode, getImagePointer],
+        [editing, mode, overlayShown, getImagePointer, annotations, visible],
     );
 
     const handleStageMove = useCallback(() => {
@@ -691,8 +798,33 @@ export const OverlayImage = memo(function OverlayImage({
             if (p) {
                 const dx = p.x - backgroundDownPos.current.x;
                 const dy = p.y - backgroundDownPos.current.y;
-                if (Math.hypot(dx, dy) > 3) backgroundMoved.current = true;
+                if (Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) backgroundMoved.current = true;
             }
+        }
+        const marqueeStart = marqueeStartRef.current;
+        if (marqueeStart && backgroundMoved.current) {
+            const pt = getImagePointer();
+            if (pt) {
+                const rect: [number, number, number, number] = [
+                    marqueeStart.x,
+                    marqueeStart.y,
+                    pt.x,
+                    pt.y,
+                ];
+                if (!marqueeRef.current) {
+                    setSelectingArea(true);
+                    setInteracting(true);
+                }
+                marqueeRef.current = rect;
+                const node = marqueeNodeRef.current;
+                if (node) {
+                    const [mx1, my1, mx2, my2] = normalizeBox(rect[0], rect[1], rect[2], rect[3]);
+                    node.setAttrs({ x: mx1, y: my1, width: mx2 - mx1, height: my2 - my1 });
+                    node.visible(true);
+                    node.getLayer()?.batchDraw();
+                }
+            }
+            return;
         }
         if (hoverAllowed) updateHover();
     }, [mode, hoverAllowed, updateHover, queueCursorUpdate, getImagePointer]);
@@ -702,68 +834,137 @@ export const OverlayImage = memo(function OverlayImage({
         setHoverIdx(null);
     }, []);
 
-    const handleStageUp = useCallback(() => {
-        const clicked = backgroundDownPos.current !== null && !backgroundMoved.current;
-        backgroundDownPos.current = null;
-        backgroundMoved.current = false;
-        if (editing && mode === 'draw') {
-            finishDraw();
-            return;
-        }
-        if (!clicked) return;
-        const pt = overlayShown ? getImagePointer() : null;
-        const hit = pt ? pickBoxAt(annotations, visible, pt.x, pt.y) : null;
-        if (hit !== null) {
-            if (!editor) return;
-            if (mode === 'erase') deleteBox(hit);
-            else editor.onSelect(hit);
-            return;
-        }
-        onBackgroundClick?.();
-    }, [
-        editing,
-        mode,
-        finishDraw,
-        overlayShown,
-        getImagePointer,
-        annotations,
-        visible,
-        editor,
-        deleteBox,
-        onBackgroundClick,
-    ]);
+    const handleStageUp = useCallback(
+        (e: KonvaEventObject<MouseEvent | TouchEvent>) => {
+            const clicked = backgroundDownPos.current !== null && !backgroundMoved.current;
+            backgroundDownPos.current = null;
+            backgroundMoved.current = false;
+            if (editing && mode === 'draw') {
+                finishDraw();
+                return;
+            }
+            if (marqueeRef.current) {
+                finishMarquee();
+                return;
+            }
+            // Armed but never dragged: a plain click, handled below.
+            marqueeStartRef.current = null;
+            if (!clicked) return;
+            const additive = e.evt.shiftKey;
+            const pt = overlayShown ? getImagePointer() : null;
+            const hit = pt ? pickBoxAt(annotations, visible, pt.x, pt.y) : null;
+            if (hit !== null) {
+                if (!editor) return;
+                if (mode === 'erase') deleteBoxes([hit]);
+                else selectBox(hit, additive);
+                return;
+            }
+            // Shift-click on empty space keeps the selection.
+            if (!additive) onBackgroundClick?.();
+        },
+        [
+            editing,
+            mode,
+            finishDraw,
+            finishMarquee,
+            overlayShown,
+            getImagePointer,
+            annotations,
+            visible,
+            editor,
+            deleteBoxes,
+            selectBox,
+            onBackgroundClick,
+        ],
+    );
 
     const handleStageDragEnd = useCallback((e: KonvaEventObject<DragEvent>) => {
         if (e.target === stageRef.current) userAdjustedRef.current = true;
     }, []);
 
-    // Enter ⇒ finish editing the selected box (deselect).
+    // Enter ⇒ finish editing the selection (deselect).
+    const hasSelection = selectedIndices.length > 0;
     useEffect(() => {
-        if (!editing || !editor || selectedIndex === null) return;
+        if (!editing || !editor || !hasSelection) return;
         const onKey = (e: KeyboardEvent) => {
             if (isTyping(e.target)) return;
             if (e.key === 'Enter') {
                 e.preventDefault();
-                editor.onSelect(null);
+                editor.onSelect([]);
             }
         };
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
-    }, [editing, editor, selectedIndex]);
+    }, [editing, editor, hasSelection]);
 
     // ── Box drag (move) ─────────────────────────────────────────────────────
+    // Dragging a box that is part of a multi-selection moves the whole group:
+    // the grabbed box is a real node, the others are offset in the batched
+    // path (boxesSceneFunc reads groupDragRef) and committed once on release.
+    const boxesShapeRef = useRef<Konva.Shape>(null);
+    const groupDragRef = useRef<{
+        index: number;
+        members: number[];
+        /** Allowed offset range that keeps every member inside the image. */
+        minDx: number;
+        maxDx: number;
+        minDy: number;
+        maxDy: number;
+        dx: number;
+        dy: number;
+    } | null>(null);
+    // The grabbed box keeps its node while hover is suspended mid-drag.
+    const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
+
     const handleBoxDragStart = useCallback(
         (index: number) => {
-            if (!editing || mode !== 'drag' || !editor) return;
-            editor.onSelect(index);
+            if (!editing || mode !== 'drag' || !editor || !imageEl) return;
+            groupDragRef.current = null;
+            if (selectedSet.has(index) && selectedIndices.length > 1) {
+                let minX = Infinity;
+                let minY = Infinity;
+                let maxX = -Infinity;
+                let maxY = -Infinity;
+                for (const i of selectedIndices) {
+                    const b = annotations[i]?.bbox;
+                    if (!b) continue;
+                    minX = Math.min(minX, b[0]);
+                    minY = Math.min(minY, b[1]);
+                    maxX = Math.max(maxX, b[2]);
+                    maxY = Math.max(maxY, b[3]);
+                }
+                groupDragRef.current = {
+                    index,
+                    members: selectedIndices.filter((i) => annotations[i] !== undefined),
+                    minDx: -minX,
+                    maxDx: imageEl.naturalWidth - maxX,
+                    minDy: -minY,
+                    maxDy: imageEl.naturalHeight - maxY,
+                    dx: 0,
+                    dy: 0,
+                };
+            } else {
+                editor.onSelect([index]);
+            }
+            setDraggingIdx(index);
             setInteracting(true);
         },
-        [editing, mode, editor],
+        [editing, mode, editor, imageEl, selectedSet, selectedIndices, annotations],
     );
 
     const handleBoxDragMove = useCallback(
         (index: number, e: KonvaEventObject<DragEvent>) => {
             if (!editing || !imageEl) return;
+            const group = groupDragRef.current;
+            if (group && group.index === index) {
+                const node = e.target;
+                const [gx1, gy1] = annotations[index].bbox;
+                group.dx = Math.max(group.minDx, Math.min(group.maxDx, node.x() - gx1));
+                group.dy = Math.max(group.minDy, Math.min(group.maxDy, node.y() - gy1));
+                node.position({ x: gx1 + group.dx, y: gy1 + group.dy });
+                boxesShapeRef.current?.getLayer()?.batchDraw();
+                return;
+            }
             // Clamp to image bounds. Konva moves the rect imperatively each
             // frame, so we DON'T set state here. The bbox is read back from
             // the node on dragEnd.
@@ -781,8 +982,29 @@ export const OverlayImage = memo(function OverlayImage({
 
     const handleBoxDragEnd = useCallback(
         (index: number, e: KonvaEventObject<DragEvent>) => {
+            const group = groupDragRef.current;
+            groupDragRef.current = null;
+            setDraggingIdx(null);
             if (!editing || !editor || !imageEl) {
                 setInteracting(false);
+                return;
+            }
+            if (group && group.index === index) {
+                const now = new Date().toISOString();
+                const next = annotations.slice();
+                if (group.dx !== 0 || group.dy !== 0) {
+                    for (const i of group.members) {
+                        const [x1, y1, x2, y2] = next[i].bbox;
+                        next[i] = {
+                            ...next[i],
+                            bbox: [x1 + group.dx, y1 + group.dy, x2 + group.dx, y2 + group.dy],
+                            origin: 'user',
+                            edited_at: now,
+                        };
+                    }
+                }
+                setInteracting(false);
+                if (group.dx !== 0 || group.dy !== 0) editor.onCommit(next);
                 return;
             }
             const node = e.target;
@@ -884,23 +1106,54 @@ export const OverlayImage = memo(function OverlayImage({
             const vy1 = -stage.y() / s - pad;
             const vx2 = vx1 + stage.width() / s + 2 * pad;
             const vy2 = vy1 + stage.height() / s + 2 * pad;
+            const group = groupDragRef.current;
+            // One path per look: plain, flagged (low confidence), selected.
+            const plain = new Path2D();
+            const flagged = new Path2D();
+            const selected = new Path2D();
+            let anySelected = false;
+            for (let i = 0; i < visible.length; i++) {
+                const index = visible[i];
+                if (index === selectedNodeIndex || index === group?.index) continue;
+                const box = annotations[index];
+                let [x1, y1, x2, y2] = box.bbox;
+                const isSelected = selectedSet.has(index);
+                if (isSelected && group) {
+                    x1 += group.dx;
+                    x2 += group.dx;
+                    y1 += group.dy;
+                    y2 += group.dy;
+                }
+                if (x2 < vx1 || x1 > vx2 || y2 < vy1 || y1 > vy2) continue;
+                const w = x2 - x1;
+                const h = y2 - y1;
+                if (w <= 0 || h <= 0) continue;
+                if (isSelected) {
+                    selected.rect(x1, y1, w, h);
+                    anySelected = true;
+                } else if (isLowConfidence(box)) {
+                    flagged.rect(x1, y1, w, h);
+                } else {
+                    plain.rect(x1, y1, w, h);
+                }
+            }
             ctx.save();
             ctx.lineWidth = STROKE_PX / s;
             ctx.strokeStyle = STROKE_BOX;
-            ctx.beginPath();
-            for (let i = 0; i < visible.length; i++) {
-                const index = visible[i];
-                if (index === selectedNodeIndex) continue;
-                const b = annotations[index].bbox;
-                if (b[2] < vx1 || b[0] > vx2 || b[3] < vy1 || b[1] > vy2) continue;
-                const w = b[2] - b[0];
-                const h = b[3] - b[1];
-                if (w > 0 && h > 0) ctx.rect(b[0], b[1], w, h);
+            ctx.stroke(plain);
+            ctx.lineWidth = STROKE_LOW_PX / s;
+            ctx.strokeStyle = STROKE_LOW;
+            ctx.stroke(flagged);
+            if (anySelected) {
+                ctx.fillStyle = FILL_SELECTED;
+                ctx.fill(selected);
+                ctx.lineWidth = STROKE_ACTIVE_PX / s;
+                ctx.strokeStyle = STROKE_SELECTED;
+                ctx.stroke(selected);
             }
-            ctx.stroke();
             ctx.restore();
         },
-        [annotations, visible, selectedNodeIndex],
+        [annotations, visible, selectedNodeIndex, selectedSet],
     );
 
     // Base dim: fill the image with semi-transparent black, then
@@ -957,9 +1210,15 @@ export const OverlayImage = memo(function OverlayImage({
     // mid-drag.
     const activeIndices: number[] = [];
     if (selectedNodeIndex !== null) activeIndices.push(selectedNodeIndex);
-    if (hoverIndex !== null && hoverIndex !== selectedNodeIndex) activeIndices.push(hoverIndex);
+    for (const index of [draggingIdx, hoverIndex]) {
+        if (index !== null && index < annotations.length && !activeIndices.includes(index)) {
+            activeIndices.push(index);
+        }
+    }
 
-    const stageDraggable = editing ? mode !== 'draw' : true;
+    // Drag mode uses an empty-space drag for the marquee; pan there with
+    // Space-drag or the middle button (forced pan) like in draw mode.
+    const stageDraggable = editing ? mode === 'erase' : true;
 
     const cursorStyle = panning
         ? 'grabbing'
@@ -973,9 +1232,15 @@ export const OverlayImage = memo(function OverlayImage({
                   : 'default'
               : hoverIndex !== null && !interacting
                 ? 'move'
-                : 'grab';
+                : editing
+                  ? 'default'
+                  : 'grab';
 
     const selectedBox = selectedNodeIndex !== null ? annotations[selectedNodeIndex] : null;
+    const multiSelected = editing && mode === 'drag' && selectedIndices.length > 1;
+    const multiFlagged = multiSelected
+        ? selectedIndices.filter((i) => annotations[i] && isLowConfidence(annotations[i])).length
+        : 0;
 
     return (
         <div className={cn('h-full', className)}>
@@ -1016,7 +1281,20 @@ export const OverlayImage = memo(function OverlayImage({
                             </div>
                             <div className="flex items-center justify-between gap-2">
                                 <dt className="text-muted-foreground">Confidence</dt>
-                                <dd className="font-mono tabular-nums">
+                                <dd
+                                    className={cn(
+                                        'flex items-center gap-1 font-mono tabular-nums',
+                                        isLowConfidence(selectedBox) && 'text-destructive',
+                                    )}
+                                    title={
+                                        isLowConfidence(selectedBox)
+                                            ? 'Low confidence — check this detection'
+                                            : undefined
+                                    }
+                                >
+                                    {isLowConfidence(selectedBox) && (
+                                        <TriangleAlert className="size-3" aria-hidden />
+                                    )}
                                     {(selectedBox.confidence * 100).toFixed(1)}%
                                 </dd>
                             </div>
@@ -1026,7 +1304,7 @@ export const OverlayImage = memo(function OverlayImage({
                                 size="sm"
                                 variant="outline"
                                 className="flex-1 text-destructive hover:bg-destructive/10 hover:text-destructive"
-                                onClick={() => deleteBox(selectedNodeIndex)}
+                                onClick={() => deleteBoxes([selectedNodeIndex])}
                             >
                                 <Trash2 />
                                 Delete
@@ -1034,7 +1312,51 @@ export const OverlayImage = memo(function OverlayImage({
                             <Button
                                 size="sm"
                                 className="flex-1"
-                                onClick={() => editor?.onSelect(null)}
+                                onClick={() => editor?.onSelect([])}
+                            >
+                                Done
+                                <span className="kbd border-primary-foreground/30 bg-primary-foreground/15 text-primary-foreground">
+                                    ↵
+                                </span>
+                            </Button>
+                        </div>
+                    </div>
+                )}
+
+                {/* Edit panel — several boxes selected */}
+                {multiSelected && (
+                    <div
+                        data-editor-chrome
+                        className="floating-panel pointer-events-auto absolute top-3 right-3 z-20 w-56 p-3"
+                    >
+                        <div className="mb-2 flex items-center justify-between">
+                            <span className="text-sm font-semibold tabular-nums">
+                                {selectedIndices.length} selected
+                            </span>
+                            {multiFlagged > 0 && (
+                                <span className="flex items-center gap-1 text-[11px] text-destructive">
+                                    <TriangleAlert className="size-3" aria-hidden />
+                                    {multiFlagged} under 50%
+                                </span>
+                            )}
+                        </div>
+                        <p className="mb-3 text-xs text-muted-foreground">
+                            Drag any selected box to move them together.
+                        </p>
+                        <div className="flex items-center gap-2">
+                            <Button
+                                size="sm"
+                                variant="outline"
+                                className="flex-1 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                                onClick={() => deleteBoxes(selectedIndices)}
+                            >
+                                <Trash2 />
+                                Delete
+                            </Button>
+                            <Button
+                                size="sm"
+                                className="flex-1"
+                                onClick={() => editor?.onSelect([])}
                             >
                                 Done
                                 <span className="kbd border-primary-foreground/30 bg-primary-foreground/15 text-primary-foreground">
@@ -1062,6 +1384,16 @@ export const OverlayImage = memo(function OverlayImage({
                 </div>
 
                 {/* What the active tool expects next */}
+                {editing && mode === 'drag' && selectedIndices.length === 0 && (
+                    <div className="pointer-events-none absolute top-3 left-1/2 z-10 -translate-x-1/2">
+                        <CanvasHint>
+                            Drag empty space to select boxes
+                            <span className="text-border">|</span>
+                            <span className="kbd">Shift</span> add
+                            <span className="kbd">Space</span> pan
+                        </CanvasHint>
+                    </div>
+                )}
                 {editing && mode === 'draw' && (
                     <div className="pointer-events-none absolute top-3 left-1/2 z-10 -translate-x-1/2">
                         <CanvasHint>
@@ -1202,7 +1534,11 @@ export const OverlayImage = memo(function OverlayImage({
                             done on the plain arrays. */}
                         {overlayShown && (
                             <Layer listening={false}>
-                                <Shape perfectDrawEnabled={false} sceneFunc={boxesSceneFunc} />
+                                <Shape
+                                    ref={boxesShapeRef}
+                                    perfectDrawEnabled={false}
+                                    sceneFunc={boxesSceneFunc}
+                                />
                             </Layer>
                         )}
 
@@ -1210,8 +1546,11 @@ export const OverlayImage = memo(function OverlayImage({
                             rubber band. A handful of nodes at most. */}
                         <Layer>
                             {activeIndices.map((index) => {
-                                const [x1, y1, x2, y2] = annotations[index].bbox;
+                                const box = annotations[index];
+                                const [x1, y1, x2, y2] = box.bbox;
                                 const isSelected = index === selectedNodeIndex;
+                                const inSelection = selectedSet.has(index);
+                                const idleStroke = isLowConfidence(box) ? STROKE_LOW : STROKE_BOX;
                                 const erasing = editing && mode === 'erase';
                                 const common = {
                                     x: x1,
@@ -1229,11 +1568,11 @@ export const OverlayImage = memo(function OverlayImage({
                                             key={`box-${index}`}
                                             ref={isSelected ? selectedRectRef : undefined}
                                             {...common}
-                                            fill={isSelected ? FILL_SELECTED : 'transparent'}
-                                            stroke={isSelected ? STROKE_SELECTED : STROKE_BOX}
+                                            fill={inSelection ? FILL_SELECTED : 'transparent'}
+                                            stroke={inSelection ? STROKE_SELECTED : idleStroke}
                                             draggable
-                                            onClick={() => editor?.onSelect(index)}
-                                            onTap={() => editor?.onSelect(index)}
+                                            onClick={(e) => selectBox(index, e.evt.shiftKey)}
+                                            onTap={() => selectBox(index, false)}
                                             onDragStart={() => handleBoxDragStart(index)}
                                             onDragMove={(e) => handleBoxDragMove(index, e)}
                                             onDragEnd={(e) => handleBoxDragEnd(index, e)}
@@ -1247,7 +1586,7 @@ export const OverlayImage = memo(function OverlayImage({
                                         key={`box-${index}`}
                                         {...common}
                                         fill={erasing ? FILL_ERASE : 'transparent'}
-                                        stroke={erasing ? STROKE_ERASE : STROKE_BOX}
+                                        stroke={erasing ? STROKE_ERASE : idleStroke}
                                         listening={false}
                                     />
                                 );
@@ -1277,6 +1616,32 @@ export const OverlayImage = memo(function OverlayImage({
                                     onTransformEnd={handleTransformEnd}
                                 />
                             )}
+
+                            {/* Marquee while selecting several boxes */}
+                            {editing &&
+                                mode === 'drag' &&
+                                selectingArea &&
+                                (() => {
+                                    const rect = marqueeRef.current;
+                                    const [mx1, my1, mx2, my2] = rect
+                                        ? normalizeBox(rect[0], rect[1], rect[2], rect[3])
+                                        : [0, 0, 0, 0];
+                                    return (
+                                        <Rect
+                                            ref={marqueeNodeRef}
+                                            x={mx1}
+                                            y={my1}
+                                            width={Math.max(0, mx2 - mx1)}
+                                            height={Math.max(0, my2 - my1)}
+                                            fill={FILL_MARQUEE}
+                                            stroke={STROKE_SELECTED}
+                                            strokeWidth={1}
+                                            strokeScaleEnabled={false}
+                                            listening={false}
+                                            perfectDrawEnabled={false}
+                                        />
+                                    );
+                                })()}
 
                             {/* Rubber-band while drawing */}
                             {editing &&

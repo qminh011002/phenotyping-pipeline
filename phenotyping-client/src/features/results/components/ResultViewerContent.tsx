@@ -30,7 +30,8 @@ interface ResultViewerContentProps {
     redoAvailable: boolean;
     savingEdits: boolean;
     savePending: boolean;
-    selectedIdx: number | null;
+    /** Indices into sessionBoxes of the selected boxes (empty = none). */
+    selectedIndices: number[];
     sessionBoxes: BBox[];
     rawSrc: string;
     undoAvailable: boolean;
@@ -38,7 +39,7 @@ interface ResultViewerContentProps {
     visibleAnnotations: BBox[];
     onBackgroundClick: (() => void) | undefined;
     onDimensions: (width: number, height: number) => void;
-    onSelect: (index: number | null) => void;
+    onSelect: (indices: number[]) => void;
     onCommit: (boxes: BBox[]) => void;
     onConfidenceChange: (value: number) => void;
     onNavigate: (index: number) => void;
@@ -68,7 +69,7 @@ export const ResultViewerContent = memo(function ResultViewerContent({
     redoAvailable,
     savingEdits,
     savePending,
-    selectedIdx,
+    selectedIndices,
     sessionBoxes,
     rawSrc,
     undoAvailable,
@@ -94,14 +95,22 @@ export const ResultViewerContent = memo(function ResultViewerContent({
             editing
                 ? {
                       mode: editorTool,
-                      selectedIndex: selectedIdx,
+                      selectedIndices,
                       confidenceThreshold,
                       defaultClass,
                       onSelect,
                       onCommit,
                   }
                 : undefined,
-        [confidenceThreshold, defaultClass, editing, editorTool, onCommit, onSelect, selectedIdx],
+        [
+            confidenceThreshold,
+            defaultClass,
+            editing,
+            editorTool,
+            onCommit,
+            onSelect,
+            selectedIndices,
+        ],
     );
 
     return (
