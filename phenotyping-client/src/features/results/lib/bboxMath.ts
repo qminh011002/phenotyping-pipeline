@@ -8,6 +8,9 @@ import type { BBox } from '@/types/api';
 /** Minimum width/height of any box in image pixels. Prevents zero-area artifacts. */
 export const MIN_BOX_SIZE = 4;
 
+/** Model detections below this confidence are flagged for review first. */
+export const LOW_CONFIDENCE = 0.5;
+
 // ── Types ─────────────────────────────────────────────────────────────────
 
 /** Handle positions on a bbox: 4 corners + 4 edge midpoints. */
@@ -220,6 +223,49 @@ export function pickBoxAt(
         }
     }
     return best;
+}
+
+/** Whether a box passes the confidence filter (hand-made boxes always do). */
+export function isShown(box: BBox, threshold: number): boolean {
+    return box.origin === 'user' || box.confidence >= threshold;
+}
+
+/** Indices of the boxes matching `predicate`. */
+export function selectIndices(boxes: BBox[], predicate: (box: BBox) => boolean): number[] {
+    const out: number[] = [];
+    for (let i = 0; i < boxes.length; i++) if (predicate(boxes[i])) out.push(i);
+    return out;
+}
+
+/**
+ * A model detection the reviewer should check first. Once a box has been
+ * drawn or edited by hand it counts as reviewed and is no longer flagged.
+ */
+export function isLowConfidence(box: BBox): boolean {
+    return box.origin !== 'user' && box.confidence < LOW_CONFIDENCE;
+}
+
+/**
+ * Indices (from `indices`) of the boxes that touch the rectangle
+ * [x1, y1, x2, y2] — corners in any order. Used by marquee selection.
+ */
+export function boxesInRect(
+    annotations: BBox[],
+    indices: ArrayLike<number>,
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+): number[] {
+    const [rx1, ry1, rx2, ry2] = normalizeBox(x1, y1, x2, y2);
+    const out: number[] = [];
+    for (let i = 0; i < indices.length; i++) {
+        const index = indices[i];
+        const b = annotations[index].bbox;
+        if (b[2] < rx1 || b[0] > rx2 || b[3] < ry1 || b[1] > ry2) continue;
+        out.push(index);
+    }
+    return out;
 }
 
 /** Full hit test: handle → body → empty. */

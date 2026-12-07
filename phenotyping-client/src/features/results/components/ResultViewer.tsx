@@ -57,7 +57,7 @@ import {
 } from '@/services/api';
 import { cn } from '@/lib/utils';
 
-import { boxesEqual } from '../lib/bboxMath';
+import { boxesEqual, isLowConfidence, isShown, selectIndices } from '../lib/bboxMath';
 import { canRedo, canUndo, editorHistoryReducer } from '../lib/editorHistory';
 
 import type { FilmstripItem } from './Filmstrip';
@@ -80,6 +80,9 @@ type SaveEditsArgs = {
     boxesToSave?: BBox[];
     force?: boolean;
 };
+
+/** Shared empty selection — keeps "nothing selected" referentially stable. */
+const NO_SELECTION: number[] = [];
 
 export function ResultViewer({ className }: ResultViewerProps) {
     const navigate = useNavigate();
@@ -118,14 +121,17 @@ export function ResultViewer({ className }: ResultViewerProps) {
     const editMode = true;
     /**
      * Active tool within edit mode.
-     * - "drag": the unified Drag tool — click a box to select it, drag its body
-     *   to move, drag a corner/side handle to resize, drag empty area to pan,
-     *   click empty area to deselect.
+     * - "drag": the unified Drag tool — click a box to select it (Shift-click
+     *   adds / removes), drag empty area to marquee-select several, drag a
+     *   selected body to move the whole selection, drag a corner/side handle
+     *   to resize a single box, click empty area to deselect. Space /
+     *   middle-drag pans.
      * - "draw": rubber-band a new box (Space / middle-drag still pans).
      * - "erase": click a box to delete it; drag to pan.
      */
     const [editorTool, setEditorTool] = useState<OverlayImageTool>('drag');
-    const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
+    // Indices into sessionBoxes of the selected boxes (empty = none).
+    const [selection, setSelection] = useState<number[]>(NO_SELECTION);
     // Classes are defined on AnalyzePage and persisted both to the batch row
     // (authoritative) and sessionStorage (used during the live processing
     // round-trip before batchDetail is loaded). Prefer the batch row when
@@ -436,7 +442,7 @@ export function ResultViewer({ className }: ResultViewerProps) {
         const imageId = currentImageDetail?.id ?? null;
         if (previousImageIdRef.current === imageId) return;
         previousImageIdRef.current = imageId;
-        setSelectedIdx(null);
+        setSelection(NO_SELECTION);
         setEditorTool('drag');
         dispatchHistory({ type: 'reset', boxes: baselineBoxesRef.current });
     }, [currentImageDetail?.id]);
@@ -590,7 +596,7 @@ export function ResultViewer({ className }: ResultViewerProps) {
             bumpCache();
             const newBaseline = (updatedImage.annotations as BBox[] | null) ?? [];
             dispatchHistory({ type: 'reset', boxes: newBaseline });
-            setSelectedIdx(null);
+            setSelection(NO_SELECTION);
         } catch {
             // Reported by toastAction.
         }
@@ -649,10 +655,11 @@ export function ResultViewer({ className }: ResultViewerProps) {
 
             if (e.key === 'Delete' || e.key === 'Backspace') {
                 e.preventDefault();
-                if (selectedIdx !== null) {
-                    const next = sessionBoxes.filter((_, i) => i !== selectedIdx);
+                if (selection.length > 0) {
+                    const doomed = new Set(selection);
+                    const next = sessionBoxes.filter((_, i) => !doomed.has(i));
                     dispatchHistory({ type: 'apply', boxes: next });
-                    setSelectedIdx(null);
+                    setSelection(NO_SELECTION);
                 }
                 return;
             }
@@ -663,14 +670,22 @@ export function ResultViewer({ className }: ResultViewerProps) {
             if (mod && ((e.shiftKey && key === 'z') || key === 'y')) {
                 e.preventDefault();
                 dispatchHistory({ type: 'redo' });
-                setSelectedIdx(null);
+                setSelection(NO_SELECTION);
                 return;
             }
 
             if (mod && key === 'z') {
                 e.preventDefault();
                 dispatchHistory({ type: 'undo' });
-                setSelectedIdx(null);
+                setSelection(NO_SELECTION);
+                return;
+            }
+
+            // Ctrl/Cmd+A — select every box on screen (passes the filter).
+            if (mod && !e.shiftKey && !e.altKey && key === 'a') {
+                e.preventDefault();
+                setEditorTool('drag');
+                setSelection(selectIndices(sessionBoxes, (b) => isShown(b, confidenceThreshold)));
                 return;
             }
 
@@ -685,13 +700,26 @@ export function ResultViewer({ className }: ResultViewerProps) {
                 if (key === 'd') {
                     e.preventDefault();
                     setEditorTool((t) => (t === 'draw' ? 'drag' : 'draw'));
-                    setSelectedIdx(null);
+                    setSelection(NO_SELECTION);
                     return;
                 }
                 if (key === 'e') {
                     e.preventDefault();
                     setEditorTool((t) => (t === 'erase' ? 'drag' : 'erase'));
-                    setSelectedIdx(null);
+                    setSelection(NO_SELECTION);
+                    return;
+                }
+                // L — select every flagged (< 50%) detection on screen, to
+                // screen them first.
+                if (key === 'l') {
+                    e.preventDefault();
+                    setEditorTool('drag');
+                    setSelection(
+                        selectIndices(
+                            sessionBoxes,
+                            (b) => isShown(b, confidenceThreshold) && isLowConfidence(b),
+                        ),
+                    );
                     return;
                 }
                 if (key === 'v') {
@@ -706,7 +734,7 @@ export function ResultViewer({ className }: ResultViewerProps) {
                 if (editorTool !== 'drag') {
                     setEditorTool('drag');
                 } else {
-                    setSelectedIdx(null);
+                    setSelection(NO_SELECTION);
                 }
                 return;
             }
@@ -722,8 +750,9 @@ export function ResultViewer({ className }: ResultViewerProps) {
         return () => window.removeEventListener('keydown', onKeyDown);
     }, [
         editMode,
-        selectedIdx,
+        selection,
         sessionBoxes,
+        confidenceThreshold,
         editorTool,
         isDirty,
         savingEdits,
@@ -814,7 +843,7 @@ export function ResultViewer({ className }: ResultViewerProps) {
     const handleSelectTool = useCallback((tool: OverlayImageTool) => {
         setEditorTool(tool);
         // Draw and erase work on the whole image, not on a selection.
-        if (tool !== 'drag') setSelectedIdx(null);
+        if (tool !== 'drag') setSelection(NO_SELECTION);
     }, []);
 
     const handleToggleOverlay = useCallback(() => setOverlayHidden((hidden) => !hidden), []);
@@ -864,12 +893,12 @@ export function ResultViewer({ className }: ResultViewerProps) {
 
     const handleUndo = useCallback(() => {
         dispatchHistory({ type: 'undo' });
-        setSelectedIdx(null);
+        setSelection(NO_SELECTION);
     }, []);
 
     const handleRedo = useCallback(() => {
         dispatchHistory({ type: 'redo' });
-        setSelectedIdx(null);
+        setSelection(NO_SELECTION);
     }, []);
 
     // Add more images to this batch: save what is on screen, then hand over
@@ -884,7 +913,7 @@ export function ResultViewer({ className }: ResultViewerProps) {
     }, [batchDetail, isDirty, handleSaveEdits, navigate]);
 
     const handleBackgroundClick = useCallback(() => {
-        setSelectedIdx(null);
+        setSelection(NO_SELECTION);
     }, []);
 
     const handleFinish = useCallback(async () => {
@@ -1020,7 +1049,7 @@ export function ResultViewer({ className }: ResultViewerProps) {
                 redoAvailable={redoAvailable}
                 savingEdits={savingEdits}
                 savePending={isDirty && !savingEdits}
-                selectedIdx={selectedIdx}
+                selectedIndices={selection}
                 sessionBoxes={sessionBoxes}
                 rawSrc={rawSrc}
                 undoAvailable={undoAvailable}
@@ -1030,7 +1059,7 @@ export function ResultViewer({ className }: ResultViewerProps) {
                     editMode && editorTool === 'drag' ? handleBackgroundClick : undefined
                 }
                 onDimensions={handleImageDimensions}
-                onSelect={setSelectedIdx}
+                onSelect={setSelection}
                 onCommit={handleEditorCommit}
                 onConfidenceChange={setConfidenceThreshold}
                 onNavigate={handleNavigate}
