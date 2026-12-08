@@ -8,7 +8,8 @@
 //   - draw tool → click to drop vertices, double-click / Enter / click the
 //     first point to close, Backspace or right-click to step back, Esc to cancel
 //   - erase tool → click a polygon to delete it
-//   - wheel zoom, drag-to-pan, Space-drag / middle-drag to pan from any tool
+//   - hand tool → drag anywhere to pan, click a polygon to select it
+//   - wheel zoom, drag empty space to pan, middle-drag to pan from any tool
 //
 // Rendering is arranged so that the common high-frequency events touch as
 // little as possible:
@@ -73,7 +74,7 @@ const STROKE_HIT_PX = 0.5;
 
 const POLYGON_COLOR = '#00FFFF';
 
-export type LarvaePolygonTool = 'select' | 'draw' | 'erase';
+export type LarvaePolygonTool = 'select' | 'hand' | 'draw' | 'erase';
 
 interface LarvaePolygonEditorProps {
     rawSrc: string;
@@ -323,13 +324,14 @@ export function LarvaePolygonEditor({
         y: number;
         tx: number;
         ty: number;
-        /** Space / middle-button pans never count as a "click on empty space". */
+        /** Middle-button pans never count as a "click on empty space". */
         forced: boolean;
+        /** Hand tool: the polygon under the press — selected if the press turns out to be a click. */
+        hitId: string | null;
     } | null>(null);
     /** Live tx/ty during a pan drag — written by the DOM, committed to state on pointerup. */
     const livePanRef = useRef<{ tx: number; ty: number } | null>(null);
     const panRafRef = useRef<number | null>(null);
-    const [spaceHeld, setSpaceHeld] = useState(false);
     const [panning, setPanning] = useState(false);
 
     const vertexDragRef = useRef<DragState | null>(null);
@@ -710,7 +712,7 @@ export function LarvaePolygonEditor({
         };
     }, [zoomAt]);
 
-    // Keyboard: + / − / 0 zoom, Space to pan from any tool.
+    // Keyboard: + / − / 0 zoom.
     useEffect(() => {
         function isTyping(target: EventTarget | null) {
             return target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
@@ -726,30 +728,19 @@ export function LarvaePolygonEditor({
             } else if (e.key === '0') {
                 e.preventDefault();
                 fitToScreen();
-            } else if (e.code === 'Space') {
-                // Don't hijack Space while a button has focus (it activates it).
-                if (e.target instanceof HTMLButtonElement) return;
-                e.preventDefault();
-                setSpaceHeld(true);
             }
         }
-        function onKeyUp(e: KeyboardEvent) {
-            if (e.code === 'Space') setSpaceHeld(false);
-        }
-        const clear = () => setSpaceHeld(false);
         window.addEventListener('keydown', onKeyDown);
-        window.addEventListener('keyup', onKeyUp);
-        window.addEventListener('blur', clear);
-        return () => {
-            window.removeEventListener('keydown', onKeyDown);
-            window.removeEventListener('keyup', onKeyUp);
-            window.removeEventListener('blur', clear);
-        };
+        return () => window.removeEventListener('keydown', onKeyDown);
     }, [zoomCentered, fitToScreen]);
 
     // ── Pan ─────────────────────────────────────────────────────────────────
-    function beginPan(e: ReactPointerEvent<HTMLDivElement>, forced: boolean) {
-        panRef.current = { x: e.clientX, y: e.clientY, tx, ty, forced };
+    function beginPan(
+        e: ReactPointerEvent<HTMLDivElement>,
+        forced: boolean,
+        hitId: string | null = null,
+    ) {
+        panRef.current = { x: e.clientX, y: e.clientY, tx, ty, forced, hitId };
         setPanning(true);
         // Promote the SVG to its own GPU layer for the duration of the pan so
         // the per-frame style.transform delta is just a layer translate, not a
@@ -758,9 +749,9 @@ export function LarvaePolygonEditor({
         if (svg) svg.style.willChange = 'transform';
     }
 
-    /** Space-drag / middle-drag: pan from any tool, even over a polygon. */
+    /** Middle-drag: pan from any tool, even over a polygon. */
     function startForcedPan(e: ReactPointerEvent<HTMLDivElement>) {
-        if (!(e.button === 1 || (e.button === 0 && spaceHeld))) return;
+        if (e.button !== 1) return;
         if (vertexDragRef.current || polygonDragRef.current) return;
         e.preventDefault();
         e.stopPropagation();
@@ -772,6 +763,19 @@ export function LarvaePolygonEditor({
         if (e.button !== 0 || panRef.current) return;
         if (vertexDragRef.current) return;
         const target = e.target as Element;
+        // Hand tool: every press pans — over a polygon too. A press that does
+        // not move selects the polygon under it (see endPan).
+        if (tool === 'hand') {
+            if (target.closest('[data-editor-chrome]')) return;
+            const hitId =
+                target.closest('[data-polygon-id]')?.getAttribute('data-polygon-id') ??
+                polygonAtPointer(e.clientX, e.clientY, target);
+            // Capture on the container: the hovered polygon's SVG copy can
+            // unmount mid-gesture.
+            containerRef.current?.setPointerCapture?.(e.pointerId);
+            beginPan(e, false, hitId);
+            return;
+        }
         // Polygon, vertex, edge interactions handle their own pointer events.
         if (
             target.closest('[data-polygon-id]') ||
@@ -843,6 +847,7 @@ export function LarvaePolygonEditor({
         // Treat a near-zero drag on empty area as deselect.
         if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 4) {
             if (!drag.forced && tool === 'select') onSelect(null);
+            else if (!drag.forced && tool === 'hand') onSelect(drag.hitId);
             const img = imgWrapRef.current;
             if (img) img.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`;
             drawGl(view);
@@ -1151,7 +1156,7 @@ export function LarvaePolygonEditor({
     }
 
     function handleSvgClick(e: React.MouseEvent<SVGSVGElement>) {
-        if (tool !== 'draw' || spaceHeld) return;
+        if (tool !== 'draw') return;
         // Clicks that hit handles stopPropagation before reaching here.
         const point = clientToImage(e.clientX, e.clientY);
         if (!point || !dims) return;
@@ -1243,7 +1248,8 @@ export function LarvaePolygonEditor({
 
     const selectedPolygon = selectedDetectionId ? polygonById.get(selectedDetectionId) : undefined;
     const hoveredPolygon = hoverId ? polygonById.get(hoverId) : undefined;
-    const showEditPanel = !!selectedPolygon && tool === 'select' && !calibrationCorners;
+    const showEditPanel =
+        !!selectedPolygon && (tool === 'select' || tool === 'hand') && !calibrationCorners;
     const draggingPolygon = draggingPolygonId ? (polygonById.get(draggingPolygonId) ?? null) : null;
 
     const centerlineIds = useMemo(() => new Set(polygons.map((p) => p.detection_id)), [polygons]);
@@ -1295,14 +1301,11 @@ export function LarvaePolygonEditor({
     const cursor =
         panning || vertexDragging
             ? 'grabbing'
-            : spaceHeld
-              ? 'grab'
-              : tool === 'draw'
-                ? 'crosshair'
-                : tool === 'erase'
-                  ? 'default'
-                  : 'grab';
-    const idleShapeCursor = spaceHeld ? 'grab' : 'pointer';
+            : tool === 'draw'
+              ? 'crosshair'
+              : tool === 'erase'
+                ? 'default'
+                : 'grab';
 
     return (
         <div
@@ -1603,11 +1606,11 @@ export function LarvaePolygonEditor({
                                         hidden={draggingPolygonId === id}
                                         invalid={isSelected && hasSelfIntersection(rendered)}
                                         cursor={
-                                            isSelected && !spaceHeld
+                                            isSelected && tool === 'select'
                                                 ? polygonDragging
                                                     ? 'grabbing'
                                                     : 'move'
-                                                : idleShapeCursor
+                                                : 'pointer'
                                         }
                                         registerNode={setPolygonNodeRef}
                                         onPointerDown={onShapeDown}
