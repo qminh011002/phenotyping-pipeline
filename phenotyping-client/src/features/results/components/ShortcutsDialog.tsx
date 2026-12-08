@@ -23,7 +23,8 @@ const isMac = typeof navigator !== 'undefined' && navigator.platform.toUpperCase
 const MOD = isMac ? '⌘' : 'Ctrl';
 
 const COMMON_TOOLS: Row[] = [
-    [['V'], 'Select tool'],
+    [['V'], 'Select tool — select, move and reshape'],
+    [['H'], 'Hand — drag to pan, click to select'],
     [['E'], 'Erase tool — click a detection to delete it'],
     [['Del'], 'Delete the selected detection'],
     [['Esc'], 'Cancel the current action / deselect'],
@@ -34,7 +35,7 @@ const VIEW: Row[] = [
     [['+'], 'Zoom in'],
     [['−'], 'Zoom out'],
     [['0'], 'Fit image to the window'],
-    [['Space', 'drag'], 'Pan from any tool'],
+    [['Middle', 'drag'], 'Pan from any tool'],
     [[`Hold ${MOD}`], 'Hide detections to see the image'],
 ];
 

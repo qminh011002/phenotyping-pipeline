@@ -6,6 +6,7 @@
 
 import {
     Eraser,
+    Hand,
     MousePointer2,
     Pencil,
     Redo2,
@@ -25,6 +26,7 @@ import { TOOL_CAPABILITIES, disabledReason, type ToolCapability } from '../toolC
 
 export type AnnotationToolId =
     | 'select'
+    | 'hand'
     | 'move'
     | 'addBox'
     | 'resize'
@@ -53,14 +55,24 @@ interface ToolDef {
 }
 
 const TOOLS: ToolDef[] = [
-    // Universal "Select / pan" tool — enters the default edit mode for the
-    // active organism (bbox-select for egg/neonate, polygon-edit for larvae).
+    // Universal "Select" tool — enters the default edit mode for the active
+    // organism (bbox-select for egg/neonate, polygon-edit for larvae).
     {
         id: 'select',
         label: 'Select',
-        hint: 'Select, move and reshape · Space-drag to pan',
+        hint: 'Select, move and reshape',
         shortcut: 'V',
         Icon: MousePointer2,
+        capability: null,
+        group: 'navigate',
+    },
+    // Universal "Hand" tool — drag anywhere to pan; a click still selects.
+    {
+        id: 'hand',
+        label: 'Hand',
+        hint: 'Drag to pan · click to select',
+        shortcut: 'H',
+        Icon: Hand,
         capability: null,
         group: 'navigate',
     },

@@ -7,7 +7,7 @@
 // Annotation editor:
 // - Boxes are rendered and edited by OverlayImage (Konva).
 // - User-drawn boxes are NOT filtered by confidence threshold.
-// - Tools: V select, D draw, E erase; Escape cancels/deselects.
+// - Tools: V select, H hand, D draw, E erase; Escape cancels/deselects.
 // - Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z redo, ? shortcut reference.
 // - Edits autosave; Reset-to-model clears them with confirmation.
 
@@ -84,6 +84,16 @@ type SaveEditsArgs = {
 /** Shared empty selection — keeps "nothing selected" referentially stable. */
 const NO_SELECTION: number[] = [];
 
+/** Select and Hand — the tools that work on a selection. */
+function isBaseTool(tool: OverlayImageTool): boolean {
+    return tool === 'drag' || tool === 'pan';
+}
+
+/** Selection shortcuts stay in the hand tool; anything else returns to select. */
+function keepBaseTool(tool: OverlayImageTool): OverlayImageTool {
+    return tool === 'pan' ? 'pan' : 'drag';
+}
+
 export function ResultViewer({ className }: ResultViewerProps) {
     const navigate = useNavigate();
     const backTo = useBackTo();
@@ -124,9 +134,11 @@ export function ResultViewer({ className }: ResultViewerProps) {
      * - "drag": the unified Drag tool — click a box to select it (Shift-click
      *   adds / removes), drag empty area to marquee-select several, drag a
      *   selected body to move the whole selection, drag a corner/side handle
-     *   to resize a single box, click empty area to deselect. Space /
-     *   middle-drag pans.
-     * - "draw": rubber-band a new box (Space / middle-drag still pans).
+     *   to resize a single box, click empty area to deselect. Middle-drag
+     *   pans.
+     * - "pan": the Hand tool — drag anywhere to pan, click a box to select it
+     *   (no marquee, no move / resize).
+     * - "draw": rubber-band a new box (middle-drag still pans).
      * - "erase": click a box to delete it; drag to pan.
      */
     const [editorTool, setEditorTool] = useState<OverlayImageTool>('drag');
@@ -443,7 +455,7 @@ export function ResultViewer({ className }: ResultViewerProps) {
         if (previousImageIdRef.current === imageId) return;
         previousImageIdRef.current = imageId;
         setSelection(NO_SELECTION);
-        setEditorTool('drag');
+        setEditorTool(keepBaseTool);
         dispatchHistory({ type: 'reset', boxes: baselineBoxesRef.current });
     }, [currentImageDetail?.id]);
 
@@ -684,7 +696,7 @@ export function ResultViewer({ className }: ResultViewerProps) {
             // Ctrl/Cmd+A — select every box on screen (passes the filter).
             if (mod && !e.shiftKey && !e.altKey && key === 'a') {
                 e.preventDefault();
-                setEditorTool('drag');
+                setEditorTool(keepBaseTool);
                 setSelection(selectIndices(sessionBoxes, (b) => isShown(b, confidenceThreshold)));
                 return;
             }
@@ -713,7 +725,7 @@ export function ResultViewer({ className }: ResultViewerProps) {
                 // screen them first.
                 if (key === 'l') {
                     e.preventDefault();
-                    setEditorTool('drag');
+                    setEditorTool(keepBaseTool);
                     setSelection(
                         selectIndices(
                             sessionBoxes,
@@ -727,11 +739,16 @@ export function ResultViewer({ className }: ResultViewerProps) {
                     setEditorTool('drag');
                     return;
                 }
+                if (key === 'h') {
+                    e.preventDefault();
+                    setEditorTool('pan');
+                    return;
+                }
             }
 
             if (e.key === 'Escape') {
                 e.preventDefault();
-                if (editorTool !== 'drag') {
+                if (!isBaseTool(editorTool)) {
                     setEditorTool('drag');
                 } else {
                     setSelection(NO_SELECTION);
@@ -843,7 +860,7 @@ export function ResultViewer({ className }: ResultViewerProps) {
     const handleSelectTool = useCallback((tool: OverlayImageTool) => {
         setEditorTool(tool);
         // Draw and erase work on the whole image, not on a selection.
-        if (tool !== 'drag') setSelection(NO_SELECTION);
+        if (!isBaseTool(tool)) setSelection(NO_SELECTION);
     }, []);
 
     const handleToggleOverlay = useCallback(() => setOverlayHidden((hidden) => !hidden), []);
@@ -1056,7 +1073,7 @@ export function ResultViewer({ className }: ResultViewerProps) {
                 viewBoxes={viewBoxes}
                 visibleAnnotations={visibleAnnotations}
                 onBackgroundClick={
-                    editMode && editorTool === 'drag' ? handleBackgroundClick : undefined
+                    editMode && isBaseTool(editorTool) ? handleBackgroundClick : undefined
                 }
                 onDimensions={handleImageDimensions}
                 onSelect={setSelection}

@@ -53,13 +53,14 @@ import { CanvasHint, SaveIndicator, ZoomControls } from './ViewerChrome';
 
 // ── Props ──────────────────────────────────────────────────────────────────
 
-export type OverlayImageTool = 'drag' | 'draw' | 'erase';
+export type OverlayImageTool = 'drag' | 'pan' | 'draw' | 'erase';
 
 export interface OverlayImageEditor {
     /**
      * drag  = select / move / resize; drag empty space to marquee-select
-     *         several boxes (pan with Space or the middle button);
-     * draw  = rubber-band a new box (pan with Space or the middle button);
+     *         several boxes (pan with the middle button);
+     * pan   = hand: drag anywhere to pan, click a box to select it;
+     * draw  = rubber-band a new box (pan with the middle button);
      * erase = click a box to delete it, drag to pan.
      */
     mode: OverlayImageTool;
@@ -247,8 +248,7 @@ export const OverlayImage = memo(function OverlayImage({
     const [cursor, setCursor] = useState<{ x: number; y: number } | null>(null);
     const cursorRafRef = useRef<number | null>(null);
     const cursorRafQueued = useRef(false);
-    // Space held → the next drag pans, whatever the tool.
-    const [spaceHeld, setSpaceHeld] = useState(false);
+    // A pan gesture is in flight (hand-tool stage drag or middle-drag).
     const [panning, setPanning] = useState(false);
 
     const editing = editor !== undefined;
@@ -393,7 +393,7 @@ export const OverlayImage = memo(function OverlayImage({
     /** Whether the pointer is currently over the stage. */
     const pointerInsideRef = useRef(false);
 
-    const hoverAllowed = overlayShown && mode !== 'draw' && !interacting;
+    const hoverAllowed = overlayShown && mode !== 'draw' && !interacting && !panning;
 
     const updateHover = useCallback(() => {
         const pt = pointerInsideRef.current ? getImagePointer() : null;
@@ -503,7 +503,7 @@ export const OverlayImage = memo(function OverlayImage({
     const handleZoomIn = useCallback(() => zoomCentered(ZOOM_FACTOR), [zoomCentered]);
     const handleZoomOut = useCallback(() => zoomCentered(1 / ZOOM_FACTOR), [zoomCentered]);
 
-    // ── Keyboard: zoom / fit / Space-to-pan ─────────────────────────────────
+    // ── Keyboard: zoom / fit ────────────────────────────────────────────────
     useEffect(() => {
         function handleKeyDown(e: KeyboardEvent) {
             if (isTyping(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
@@ -516,28 +516,13 @@ export const OverlayImage = memo(function OverlayImage({
             } else if (e.key === '0') {
                 e.preventDefault();
                 fitToScreen();
-            } else if (e.code === 'Space') {
-                // Don't hijack Space while a button has focus (it activates it).
-                if (e.target instanceof HTMLButtonElement) return;
-                e.preventDefault();
-                setSpaceHeld(true);
             }
         }
-        function handleKeyUp(e: KeyboardEvent) {
-            if (e.code === 'Space') setSpaceHeld(false);
-        }
-        const clear = () => setSpaceHeld(false);
         window.addEventListener('keydown', handleKeyDown);
-        window.addEventListener('keyup', handleKeyUp);
-        window.addEventListener('blur', clear);
-        return () => {
-            window.removeEventListener('keydown', handleKeyDown);
-            window.removeEventListener('keyup', handleKeyUp);
-            window.removeEventListener('blur', clear);
-        };
+        return () => window.removeEventListener('keydown', handleKeyDown);
     }, [fitToScreen, handleZoomIn, handleZoomOut]);
 
-    // ── Forced pan (Space-drag / middle-drag) ───────────────────────────────
+    // ── Forced pan (middle-drag) ────────────────────────────────────────────
     // Captured on the container before Konva sees the press, so it pans from
     // any tool — including draw mode and when the pointer is over a box.
     const forcedPanRef = useRef<{
@@ -549,7 +534,7 @@ export const OverlayImage = memo(function OverlayImage({
     } | null>(null);
 
     function startForcedPan(e: ReactPointerEvent<HTMLDivElement>) {
-        if (!(e.button === 1 || (e.button === 0 && spaceHeld))) return;
+        if (e.button !== 1) return;
         if ((e.target as Element).closest('[data-editor-chrome]')) return;
         const stage = stageRef.current;
         if (!stage || interacting) return;
@@ -878,8 +863,19 @@ export const OverlayImage = memo(function OverlayImage({
         ],
     );
 
+    // Stage drags (hand / erase / view) pan imperatively in Konva; React only
+    // hears the start and the end, for the cursor and the hover freeze.
+    // Box drags bubble here too, hence the target check.
+    const handleStageDragStart = useCallback((e: KonvaEventObject<DragEvent>) => {
+        if (e.target !== stageRef.current) return;
+        setPanning(true);
+        setHoverIdx(null);
+    }, []);
+
     const handleStageDragEnd = useCallback((e: KonvaEventObject<DragEvent>) => {
-        if (e.target === stageRef.current) userAdjustedRef.current = true;
+        if (e.target !== stageRef.current) return;
+        userAdjustedRef.current = true;
+        setPanning(false);
     }, []);
 
     // Enter ⇒ finish editing the selection (deselect).
@@ -1216,28 +1212,39 @@ export const OverlayImage = memo(function OverlayImage({
         }
     }
 
-    // Drag mode uses an empty-space drag for the marquee; pan there with
-    // Space-drag or the middle button (forced pan) like in draw mode.
-    const stageDraggable = editing ? mode === 'erase' : true;
+    // Drag mode uses an empty-space drag for the marquee; pan there with the
+    // middle button (forced pan) like in draw mode — or switch to the hand.
+    const stageDraggable = editing ? mode === 'erase' || mode === 'pan' : true;
 
     const cursorStyle = panning
         ? 'grabbing'
-        : spaceHeld
-          ? 'grab'
-          : mode === 'draw'
-            ? 'crosshair'
-            : editing && mode === 'erase'
-              ? hoverIndex !== null
-                  ? 'pointer'
+        : mode === 'draw'
+          ? 'crosshair'
+          : editing && (mode === 'erase' || mode === 'pan')
+            ? hoverIndex !== null
+                ? 'pointer'
+                : mode === 'pan'
+                  ? 'grab'
                   : 'default'
-              : hoverIndex !== null && !interacting
-                ? 'move'
-                : editing
-                  ? 'default'
-                  : 'grab';
+            : hoverIndex !== null && !interacting
+              ? 'move'
+              : editing
+                ? 'default'
+                : 'grab';
 
-    const selectedBox = selectedNodeIndex !== null ? annotations[selectedNodeIndex] : null;
-    const multiSelected = editing && mode === 'drag' && selectedIndices.length > 1;
+    /** The single selected box the edit panel describes (select or hand tool). */
+    const panelIndex =
+        editing &&
+        (mode === 'drag' || mode === 'pan') &&
+        overlayShown &&
+        selectedIndex !== null &&
+        annotations[selectedIndex] !== undefined &&
+        isVisible(annotations[selectedIndex], deferredThreshold)
+            ? selectedIndex
+            : null;
+    const selectedBox = panelIndex !== null ? annotations[panelIndex] : null;
+    const multiSelected =
+        editing && (mode === 'drag' || mode === 'pan') && selectedIndices.length > 1;
     const multiFlagged = multiSelected
         ? selectedIndices.filter((i) => annotations[i] && isLowConfidence(annotations[i])).length
         : 0;
@@ -1256,14 +1263,14 @@ export const OverlayImage = memo(function OverlayImage({
                 data-testid="bbox-editor"
             >
                 {/* Edit panel — selected box */}
-                {selectedBox && selectedNodeIndex !== null && (
+                {selectedBox && panelIndex !== null && (
                     <div
                         data-editor-chrome
                         className="floating-panel pointer-events-auto absolute top-3 right-3 z-20 w-56 p-3"
                     >
                         <div className="mb-2 flex items-center justify-between">
                             <span className="text-sm font-semibold tabular-nums">
-                                #{selectedNodeIndex + 1}
+                                #{panelIndex + 1}
                             </span>
                             <span className="text-[11px] text-muted-foreground">
                                 {selectedBox.origin === 'user'
@@ -1304,7 +1311,7 @@ export const OverlayImage = memo(function OverlayImage({
                                 size="sm"
                                 variant="outline"
                                 className="flex-1 text-destructive hover:bg-destructive/10 hover:text-destructive"
-                                onClick={() => deleteBoxes([selectedNodeIndex])}
+                                onClick={() => deleteBoxes([panelIndex])}
                             >
                                 <Trash2 />
                                 Delete
@@ -1390,7 +1397,16 @@ export const OverlayImage = memo(function OverlayImage({
                             Drag empty space to select boxes
                             <span className="text-border">|</span>
                             <span className="kbd">Shift</span> add
-                            <span className="kbd">Space</span> pan
+                            <span className="kbd">H</span> hand
+                        </CanvasHint>
+                    </div>
+                )}
+                {editing && mode === 'pan' && selectedIndices.length === 0 && (
+                    <div className="pointer-events-none absolute top-3 left-1/2 z-10 -translate-x-1/2">
+                        <CanvasHint>
+                            Drag to pan · click a box to select it
+                            <span className="text-border">|</span>
+                            <span className="kbd">V</span> select
                         </CanvasHint>
                     </div>
                 )}
@@ -1399,7 +1415,6 @@ export const OverlayImage = memo(function OverlayImage({
                         <CanvasHint>
                             Drag to draw a box
                             <span className="text-border">|</span>
-                            <span className="kbd">Space</span> pan
                             <span className="kbd">Esc</span> cancel
                         </CanvasHint>
                     </div>
@@ -1469,6 +1484,7 @@ export const OverlayImage = memo(function OverlayImage({
                         width={stageSize.width}
                         height={stageSize.height}
                         draggable={stageDraggable}
+                        dragDistance={DRAG_THRESHOLD_PX}
                         onWheel={handleWheel}
                         onMouseDown={handleStageDown}
                         onMouseMove={handleStageMove}
@@ -1477,6 +1493,7 @@ export const OverlayImage = memo(function OverlayImage({
                         onTouchStart={handleStageDown}
                         onTouchMove={handleStageMove}
                         onTouchEnd={handleStageUp}
+                        onDragStart={handleStageDragStart}
                         onDragEnd={handleStageDragEnd}
                     >
                         {/* Image layer */}
@@ -1579,14 +1596,27 @@ export const OverlayImage = memo(function OverlayImage({
                                         />
                                     );
                                 }
-                                // Erase / view mode: highlight only. Clicks are
-                                // resolved by the stage-level hit test.
+                                // Hand / erase / view mode: highlight only. Clicks
+                                // are resolved by the stage-level hit test.
+                                const picked = editing && mode === 'pan' && inSelection;
                                 return (
                                     <Rect
                                         key={`box-${index}`}
                                         {...common}
-                                        fill={erasing ? FILL_ERASE : 'transparent'}
-                                        stroke={erasing ? STROKE_ERASE : idleStroke}
+                                        fill={
+                                            erasing
+                                                ? FILL_ERASE
+                                                : picked
+                                                  ? FILL_SELECTED
+                                                  : 'transparent'
+                                        }
+                                        stroke={
+                                            erasing
+                                                ? STROKE_ERASE
+                                                : picked
+                                                  ? STROKE_SELECTED
+                                                  : idleStroke
+                                        }
                                         listening={false}
                                     />
                                 );

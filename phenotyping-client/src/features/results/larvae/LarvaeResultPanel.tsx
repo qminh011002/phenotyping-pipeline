@@ -263,7 +263,9 @@ export function LarvaeResultPanel({ organism, className }: LarvaeResultPanelProp
         setSmoothPreview(null);
         setCalMode('idle');
         setCalCorners(null);
-        setActiveTool((cur) => (cur === 'erase' || cur === 'addPolygon' ? cur : 'select'));
+        setActiveTool((cur) =>
+            cur === 'erase' || cur === 'addPolygon' || cur === 'hand' ? cur : 'select',
+        );
     }, [imageId]);
 
     const currentRow = summary?.images[currentIndex] ?? null;
@@ -341,7 +343,13 @@ export function LarvaeResultPanel({ organism, className }: LarvaeResultPanelProp
     } = edits;
 
     const polygonTool: LarvaePolygonTool =
-        activeTool === 'addPolygon' ? 'draw' : activeTool === 'erase' ? 'erase' : 'select';
+        activeTool === 'addPolygon'
+            ? 'draw'
+            : activeTool === 'erase'
+              ? 'erase'
+              : activeTool === 'hand'
+                ? 'hand'
+                : 'select';
     // Edits the server does not have yet. Compared against the stored
     // detections, so it is true from the first changed vertex until the save
     // that carries it has been acknowledged.
@@ -853,6 +861,11 @@ export function LarvaeResultPanel({ organism, className }: LarvaeResultPanelProp
                     setActiveTool('select');
                     setSelectedDetectionId(null);
                     return;
+                case 'hand':
+                    // Hand keeps the selection — it only changes what a drag does.
+                    if (calMode !== 'idle') exitCalibration();
+                    setActiveTool('hand');
+                    return;
                 case 'addPolygon':
                 case 'erase':
                     if (calMode !== 'idle') exitCalibration();
@@ -871,7 +884,15 @@ export function LarvaeResultPanel({ organism, className }: LarvaeResultPanelProp
     );
 
     const handleEditorToolChange = useCallback((next: LarvaePolygonTool) => {
-        setActiveTool(next === 'draw' ? 'addPolygon' : next === 'erase' ? 'erase' : 'select');
+        setActiveTool(
+            next === 'draw'
+                ? 'addPolygon'
+                : next === 'erase'
+                  ? 'erase'
+                  : next === 'hand'
+                    ? 'hand'
+                    : 'select',
+        );
     }, []);
 
     // Ctrl/Cmd-hold → reveal raw image (hide polygon overlay). Mirrors the
@@ -941,6 +962,11 @@ export function LarvaeResultPanel({ organism, className }: LarvaeResultPanelProp
                 handleSelectTool('select');
                 return;
             }
+            if (key === 'h') {
+                e.preventDefault();
+                handleSelectTool('hand');
+                return;
+            }
             if (key === 'd') {
                 e.preventDefault();
                 handleSelectTool('addPolygon');
@@ -964,7 +990,7 @@ export function LarvaeResultPanel({ organism, className }: LarvaeResultPanelProp
                     exitCalibration();
                     return;
                 }
-                if (activeTool !== 'select') setActiveTool('select');
+                if (activeTool !== 'select' && activeTool !== 'hand') setActiveTool('select');
                 else setSelectedDetectionId(null);
             }
         }

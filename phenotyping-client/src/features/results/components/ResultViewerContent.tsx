@@ -180,19 +180,21 @@ export const ResultViewerContent = memo(function ResultViewerContent({
 
 const TOOL_BY_ID: Partial<Record<AnnotationToolId, OverlayImageTool>> = {
     select: 'drag',
+    hand: 'pan',
     addBox: 'draw',
     erase: 'erase',
 };
 
 const ID_BY_TOOL: Record<OverlayImageTool, AnnotationToolId> = {
     drag: 'select',
+    pan: 'hand',
     draw: 'addBox',
     erase: 'erase',
 };
 
 // Tool rail — the shared AnnotationToolbar, mapped onto the bbox editor's
-// three modes (drag = select / move / resize, draw = rubber-band a new box,
-// erase = click to delete) plus history.
+// modes (drag = select / move / resize, pan = hand, draw = rubber-band a new
+// box, erase = click to delete) plus history.
 function BboxToolRail({
     organism,
     editorTool,
